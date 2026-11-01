@@ -46,6 +46,34 @@ def metadata():
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
+FAVORITE_KINDS = {'cron', 'intraday', 'schedule'}
+
+
+def dashboard_favorites():
+    return metadata().get('dashboard_favorites', {})
+
+
+def set_dashboard_favorite(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('Preferito non valido')
+    kind, identity, enabled = payload.get('kind'), payload.get('id'), payload.get('favorite')
+    if not isinstance(kind, str) or kind not in FAVORITE_KINDS:
+        raise ValueError('Tipo preferito non valido')
+    if not isinstance(identity, str) or not identity.strip() or len(identity) > 256:
+        raise ValueError('Identificativo preferito non valido')
+    if not isinstance(enabled, bool):
+        raise ValueError('favorite deve essere booleano')
+    with registry() as state:
+        favorites = state.setdefault('dashboard_favorites', {})
+        ids = set(favorites.get(kind, []))
+        if enabled:
+            ids.add(identity)
+        else:
+            ids.discard(identity)
+        favorites[kind] = sorted(ids)
+        return dict(favorites)
+
+
 @lru_cache(maxsize=256)
 def benchmark_coverage(path, mtime_ns, size):
     import pandas as pd
@@ -352,13 +380,24 @@ class SimulationService:
                         data_coverage=coverage, requested_at=datetime.now(timezone.utc).isoformat())
         return self.calculations.create_job(kind='simulation', profile=snapshot['profile'], snapshot=snapshot)
 
-    def jobs(self):
-        saved = metadata().get('runs', {})
-        rows = self.repo.list_calculation_jobs(limit=200, kinds=('simulation', 'market_data_refresh'))
+    def jobs(self, schedule_id=None):
+        state = metadata()
+        saved = state.get('runs', {})
+        if schedule_id:
+            if schedule_id not in state.get('schedules', {}):
+                raise LookupError('Schedulazione non trovata')
+            rows = self.repo.list_calculation_jobs(profile='simulation-' + schedule_id,
+                                                  limit=200, kinds=('simulation',))
+        else:
+            rows = self.repo.list_calculation_jobs(limit=200, kinds=('simulation', 'market_data_refresh'))
         # Pinned runs remain reachable even after they fall outside the recent window.
         present = {r['id'] for r in rows}
-        for identity, entry in saved.items():
-            if entry.get('pinned') and identity not in present:
+        retained = {identity for identity, entry in saved.items() if entry.get('pinned')} if not schedule_id else set()
+        for schedule in state.get('schedules', {}).values():
+            if not schedule_id or schedule['id'] == schedule_id:
+                retained.update(identity for identity in (schedule.get('last_job_id'), schedule.get('source_job_id')) if identity)
+        for identity in retained:
+            if identity not in present:
                 row = self.repo.get_calculation_job(identity)
                 if row and row['kind'] == 'simulation':
                     rows.append(row)

@@ -445,3 +445,60 @@ def test_trade_endpoint_filters_symbol_before_pagination(tmp_path, monkeypatch):
     assert data['total'] == 2
     assert data['rows'] == [{'symbol': 'AAPL', 'price': 30}]
     assert client.get('/dyn/simulations/jobs/run/trades').json['total'] == 3
+
+
+def test_dashboard_favorites_are_durable_isolated_by_kind_and_do_not_change_schedules(isolated):
+    srv, _ = isolated
+    with srv.registry() as state:
+        state['schedules'] = {'daily': {'id': 'daily', 'enabled': True}}
+    for kind in ('cron', 'intraday', 'schedule'):
+        srv.set_dashboard_favorite({'kind': kind, 'id': 'daily', 'favorite': True})
+    srv.set_dashboard_favorite({'kind': 'cron', 'id': 'daily', 'favorite': False})
+    assert srv.dashboard_favorites() == {'cron': [], 'intraday': ['daily'], 'schedule': ['daily']}
+    assert srv.metadata()['schedules'] == {'daily': {'id': 'daily', 'enabled': True}}
+    # Idempotent writes and no collisions with another identity.
+    srv.set_dashboard_favorite({'kind': 'schedule', 'id': 'daily', 'favorite': True})
+    srv.set_dashboard_favorite({'kind': 'schedule', 'id': 'second', 'favorite': True})
+    assert srv.dashboard_favorites()['schedule'] == ['daily', 'second']
+
+
+@pytest.mark.parametrize('payload', [None, [], {}, {'kind': []},
+    {'kind': 'run', 'id': 'single', 'favorite': True},
+    {'kind': 'cron', 'id': '', 'favorite': True},
+    {'kind': 'cron', 'id': 'live', 'favorite': 'false'}])
+def test_dashboard_favorites_reject_invalid_payload(isolated, payload):
+    srv, _ = isolated
+    with pytest.raises(ValueError):
+        srv.set_dashboard_favorite(payload)
+    assert srv.dashboard_favorites() == {}
+
+
+def test_dashboard_favorites_api_round_trip(isolated):
+    from app import simulations as views
+    app = Flask(__name__)
+    app.register_blueprint(views.sim_bp, url_prefix='/dyn/simulations')
+    client = app.test_client()
+    assert client.get('/dyn/simulations/dashboard-favorites').json == {}
+    response = client.put('/dyn/simulations/dashboard-favorites', json={'kind': 'intraday', 'id': 'portfolio/live', 'favorite': True})
+    assert response.status_code == 200
+    assert client.get('/dyn/simulations/dashboard-favorites').json == {'intraday': ['portfolio/live']}
+    assert client.put('/dyn/simulations/dashboard-favorites', json={'kind': 'run', 'id': 'one', 'favorite': True}).status_code == 400
+
+
+def test_schedules_keep_latest_job_outside_recent_window_and_load_scoped_history(isolated, monkeypatch):
+    srv, _ = isolated
+    calls = []
+    rows = {key: {'id': key, 'kind': 'simulation', 'result': {}} for key in ('last', 'seed', 'previous')}
+    class Repo:
+        def list_calculation_jobs(self, **kwargs):
+            calls.append(kwargs)
+            return [rows['previous']] if kwargs.get('profile') else []
+        def get_calculation_job(self, identity): return rows.get(identity)
+    monkeypatch.setattr(srv, 'enrich_performance', lambda row: {})
+    with srv.registry() as state:
+        state['schedules'] = {'a': {'id': 'a', 'last_job_id': 'last', 'source_job_id': 'seed'}}
+    service = srv.SimulationService(None, None, Repo())
+    assert {row['id'] for row in service.jobs()} == {'last', 'seed'}
+    assert {row['id'] for row in service.jobs(schedule_id='a')} == {'last', 'seed', 'previous'}
+    assert calls[-1]['profile'] == 'simulation-a'
+    with pytest.raises(LookupError): service.jobs(schedule_id='missing')

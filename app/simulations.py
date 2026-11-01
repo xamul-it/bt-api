@@ -38,6 +38,18 @@ def failed(exc):
     return jsonify(error='Operazione non riuscita. Consultare i log API o riprovare.'), 500
 
 
+@sim_bp.get('/dashboard-favorites')
+def dashboard_favorites():
+    from app.service.simulation_service import dashboard_favorites as read_favorites
+    return jsonify(read_favorites())
+
+
+@sim_bp.put('/dashboard-favorites')
+def dashboard_favorite_save():
+    from app.service.simulation_service import set_dashboard_favorite
+    return jsonify(set_dashboard_favorite(request.get_json()))
+
+
 @sim_bp.get('/catalog')
 def catalog():
     from profile_baseline import SCHEDULED_DIR
@@ -109,7 +121,8 @@ def validate():
 
 @sim_bp.get('/jobs')
 def jobs():
-    return jsonify(service.jobs())
+    schedule_id = request.args.get('schedule_id')
+    return jsonify(service.jobs(schedule_id=schedule_id) if schedule_id else service.jobs())
 
 
 @sim_bp.post('/jobs')

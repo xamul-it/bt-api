@@ -1165,6 +1165,16 @@ def watchtower_cron_profiles():
     return jsonify(summary)
 
 
+@obs_bp.get('/watchtower/cron/<profile>/performance')
+def watchtower_cron_performance(profile):
+    missing = _require_repo()
+    if missing:
+        return missing
+    from app.service.cron_performance import profile_performance
+    from app.live import _alpaca_get
+    return jsonify(profile_performance(repo, profile, _alpaca_get))
+
+
 @obs_bp.route("/watchtower/cron/<profile>/overview", methods=["GET"])
 def watchtower_cron_overview(profile):
     missing = _require_repo()
