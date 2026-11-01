@@ -68,6 +68,10 @@ def test_order_limit_is_explicit(client, monkeypatch):
 
 
 @pytest.mark.parametrize('candidate,allowed,expected', [
+    ('https://bt-dash.ilz.it/dash/#/Alpaca', 'https://bt-dash.ilz.it', True),
+    ('https://bt-dash.ilz.it:443/dash/', 'https://bt-dash.ilz.it', True),
+    ('https://bt-dash.ilz.it.evil.test/dash/', 'https://bt-dash.ilz.it', False),
+    ('http://bt-dash.ilz.it/dash/', 'https://bt-dash.ilz.it', False),
     ('https://ilz.duckdns.org:1443/dash/', 'https://ilz.duckdns.org:1443', True),
     ('https://ilz.duckdns.org/dash/#/Alpaca', 'https://ilz.duckdns.org', True),
     ('https://ilz.duckdns.org:443/dash/', 'https://ilz.duckdns.org', True),
@@ -94,3 +98,15 @@ def test_browser_referer_without_origin_is_accepted(client, monkeypatch):
     response = client.get('/al/contexts', headers={
         'Origin': 'https://evil.test', 'Referer': 'https://ilz.duckdns.org:1443/dash/'})
     assert response.status_code == 403
+
+
+def test_production_dashboard_origin_and_referer(client, monkeypatch):
+    monkeypatch.setattr(live, 'ENABLE_ORIGIN_CHECK', True)
+    monkeypatch.setattr(live, 'ALLOWED_ORIGINS', 'https://bt-dash.ilz.it,https://ilz.duckdns.org,https://ilz.duckdns.org:1443')
+    monkeypatch.setattr(live.repo, 'available', lambda: True)
+    monkeypatch.setattr(live.repo, 'list_alpaca_portfolios', lambda active_only: [])
+    monkeypatch.setattr(live.repo, 'list_assigned_portfolios', lambda: [])
+    for headers in ({'Referer': 'https://bt-dash.ilz.it/dash/'}, {'Origin': 'https://bt-dash.ilz.it'}):
+        assert client.get('/al/contexts', headers=headers).status_code == 200
+    assert client.get('/al/contexts', headers={'Origin': 'https://bt-dash.ilz.it.evil.test'}).status_code == 403
+    assert client.get('/al/contexts', headers={'Origin': 'http://bt-dash.ilz.it'}).status_code == 403
