@@ -241,7 +241,7 @@ def _artifact_metrics(path, mtime_ns, size):
 def _daily_risk_metrics(path, mtime_ns, size):
     """Full-history daily risk metrics, annualized over 252 sessions (rf=0)."""
     import pandas as pd
-    empty = dict(sharpe=None, sortino=None, volatility_pct=None)
+    empty = dict(sharpe=None, sortino=None, volatility_pct=None, volatility_positive_pct=None, volatility_negative_pct=None)
     try:
         returns = pd.read_csv(path).iloc[:, -1].astype(float)
         if len(returns) < 2 or not returns.map(math.isfinite).all():
@@ -252,6 +252,7 @@ def _daily_risk_metrics(path, mtime_ns, size):
             sharpe=_finite_number(returns.mean() / deviation * math.sqrt(252)) if deviation else None,
             sortino=_finite_number(returns.mean() / downside * math.sqrt(252)) if downside else None,
             volatility_pct=_finite_number(deviation * math.sqrt(252) * 100),
+            **studio.partial_volatility(returns),
         )
     except (OSError, ValueError, IndexError, pd.errors.EmptyDataError):
         return empty
@@ -314,7 +315,7 @@ def enrich_performance(row):
     if row.get('kind') != 'simulation' or not row.get('done'):
         return receipt
     recovered = {}
-    daily_metrics = dict(sharpe=None, sortino=None, volatility_pct=None)
+    daily_metrics = dict(sharpe=None, sortino=None, volatility_pct=None, volatility_positive_pct=None, volatility_negative_pct=None)
     log_path = row.get('log_path')
     if log_path:
         path = Path(log_path)
@@ -355,7 +356,9 @@ def enrich_performance(row):
                     pass
     # Historical receipts/logs contain the old annual Sharpe: never expose it
     # under the daily Sharpe column, even when the daily series is unavailable.
-    performance.update(daily_metrics)
+    for key, value in daily_metrics.items():
+        if value is not None or key not in ('volatility_positive_pct', 'volatility_negative_pct'):
+            performance[key] = value
     daily_sharpe = daily_metrics['sharpe']
     if isinstance(receipt.get('results'), dict):
         receipt['results'] = dict(receipt['results'], Sharpe=round(daily_sharpe, 3) if daily_sharpe is not None else None)

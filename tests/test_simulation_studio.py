@@ -396,6 +396,8 @@ def test_historical_sharpe_is_replaced_with_daily_full_history(isolated, monkeyp
     assert result['performance']['sharpe'] == pytest.approx(expected)
     assert result['performance']['sortino'] == pytest.approx(returns.mean() / (returns.clip(upper=0).pow(2).mean() ** .5) * 252 ** .5)
     assert result['performance']['volatility_pct'] == pytest.approx(returns.std(ddof=1) * 252 ** .5 * 100)
+    assert result['performance']['volatility_positive_pct'] == pytest.approx((returns.clip(lower=0).pow(2).mean() ** .5) * 252 ** .5 * 100)
+    assert result['performance']['volatility_negative_pct'] == pytest.approx((returns.clip(upper=0).pow(2).mean() ** .5) * 252 ** .5 * 100)
     assert result['results']['Sharpe'] == round(expected, 3)
     assert row['result']['results']['Sharpe'] == 1.42
     returns[:] = 0
