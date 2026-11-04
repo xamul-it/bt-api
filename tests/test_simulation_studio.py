@@ -504,3 +504,66 @@ def test_schedules_keep_latest_job_outside_recent_window_and_load_scoped_history
     assert {row['id'] for row in service.jobs(schedule_id='a')} == {'last', 'seed', 'previous'}
     assert calls[-1]['profile'] == 'simulation-a'
     with pytest.raises(LookupError): service.jobs(schedule_id='missing')
+
+
+def test_jobs_read_persistent_metrics_without_accessing_artifacts(isolated, monkeypatch):
+    srv, _ = isolated
+    row = dict(id='run', kind='simulation', done=True, request_snapshot={},
+               result={'run_id': 'run', 'strategy': 'x.Y', 'performance': {'sharpe': 99}})
+    class Repo:
+        def list_calculation_jobs(self, **kwargs): return [row]
+    class Cache:
+        def read(self, ids): return {'run': {'version': srv.METRICS_CACHE_VERSION, 'performance': {'sharpe': 1.2}, 'computed_at': '2026-01-01'}}
+        def status(self, job_id, cached): return {'status': 'ready'}
+        def schedule(self, *args, **kwargs): raise AssertionError('cached job must not be queued')
+    monkeypatch.setattr(srv, 'enrich_performance', lambda row: (_ for _ in ()).throw(AssertionError('disk read')))
+    service = srv.SimulationService(None, None, Repo())
+    service.metrics_cache = Cache()
+    assert service.jobs()[0]['result']['performance']['sharpe'] == 1.2
+
+
+def test_missing_cache_is_queued_without_serving_legacy_sharpe(isolated):
+    srv, _ = isolated
+    row = dict(id='run', kind='simulation', done=True, request_snapshot={},
+               result={'run_id': 'run', 'strategy': 'x.Y', 'performance': {'sharpe': 99}})
+    class Repo:
+        def list_calculation_jobs(self, **kwargs): return [row]
+    class Cache:
+        def __init__(self): self.queued = []
+        def read(self, ids): return {}
+        def status(self, job_id, cached): return {'status': 'updating'}
+        def schedule(self, row, **kwargs): self.queued.append(row['id'])
+    service = srv.SimulationService(None, None, Repo())
+    service.metrics_cache = Cache()
+    result = service.jobs()[0]
+    assert result['result']['performance']['sharpe'] is None
+    assert service.metrics_cache.queued == ['run']
+
+
+def test_background_refresh_keeps_previous_metrics_on_incomplete_result(isolated, monkeypatch):
+    srv, _ = isolated
+    class Repo:
+        def connect(self): raise AssertionError('must not write incomplete data')
+    cache = srv.MetricsCache(Repo())
+    monkeypatch.setattr(cache, 'read', lambda ids: {'run': {'performance': {'sharpe': 1.5}, 'version': 1}})
+    monkeypatch.setattr(srv, 'enrich_performance', lambda row: {'performance': {'sharpe': None, 'sortino': 0.4}})
+    assert cache.schedule({'id': 'run'}, force=True)
+    cache.queue.join()
+    status = cache.status('run', {'version': 1, 'computed_at': 'before'})
+    assert status['status'] == 'error'
+    assert status['computed_at'] == 'before'
+    assert 'conservate' in status['error']
+
+
+def test_refresh_metrics_endpoint_queues_one_run(isolated, monkeypatch):
+    from app import simulations as views
+    class Service:
+        def refresh_metrics(self, job_id):
+            assert job_id == 'run-id'
+            return {'status': 'updating'}
+    monkeypatch.setattr(views, 'service', Service())
+    app = Flask(__name__)
+    app.register_blueprint(views.sim_bp, url_prefix='/dyn/simulations')
+    response = app.test_client().post('/dyn/simulations/jobs/run-id/refresh-metrics')
+    assert response.status_code == 202
+    assert response.json['status'] == 'updating'

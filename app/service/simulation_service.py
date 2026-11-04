@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import fcntl
 import io
+import itertools
 import json
 import math
 import os
 import re
+import queue
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -18,6 +21,87 @@ from apscheduler.triggers.cron import CronTrigger
 
 import simulation_studio as studio
 from app.paths import CONFIG_PATH
+
+METRICS_CACHE_VERSION = 2
+
+
+class MetricsCache:
+    """One background reader; HTTP requests never touch historical artifacts."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.pending = set()
+        self.errors = {}
+        self.lock = threading.Lock()
+        self.queue = queue.PriorityQueue(maxsize=512)
+        self.sequence = itertools.count()
+        self.worker = None
+
+    def read(self, ids):
+        if not ids or not hasattr(self.repo, 'connect'):
+            return {}
+        with self.repo.connect() as conn, conn.cursor() as cur:
+            cur.execute('SELECT job_id::text, version, performance, computed_at FROM backtesting_metrics_cache WHERE job_id = ANY(%s::uuid[])', (list(ids),))
+            return {str(job_id): dict(version=version, performance=performance,
+                                      computed_at=computed_at.isoformat())
+                    for job_id, version, performance, computed_at in cur.fetchall()}
+
+    def schedule(self, row, *, force=False):
+        job_id = str(row['id'])
+        if not hasattr(self.repo, 'connect'):
+            return False
+        with self.lock:
+            if job_id in self.pending or (job_id in self.errors and not force):
+                return False
+            try:
+                self.queue.put_nowait((0 if force else 1, next(self.sequence), dict(row), force))
+            except queue.Full:
+                return False
+            self.pending.add(job_id)
+            self.errors.pop(job_id, None)
+            if not self.worker or not self.worker.is_alive():
+                self.worker = threading.Thread(target=self._work, name='backtesting-metrics-cache', daemon=True)
+                self.worker.start()
+        return True
+
+    def status(self, job_id, cached):
+        with self.lock:
+            state = 'updating' if job_id in self.pending else ('error' if job_id in self.errors else
+                    ('ready' if cached and cached['version'] == METRICS_CACHE_VERSION else 'missing'))
+            error = self.errors.get(job_id)
+        return dict(status=state, computed_at=cached.get('computed_at') if cached else None, error=error)
+
+    def _work(self):
+        while True:
+            _, _, row, force = self.queue.get()
+            job_id = str(row['id'])
+            try:
+                if force:
+                    for loader in (_log_metrics, _artifact_metrics, _daily_risk_metrics, _stats_risk_metrics):
+                        loader.cache_clear()
+                receipt = enrich_performance(row)
+                performance = receipt.get('performance') or {}
+                # Do not replace a valid cache when artifacts are unavailable.
+                if not any(performance.get(key) is not None for key in ('sharpe', 'sortino', 'volatility_pct', 'average_trade_return_pct')):
+                    raise ValueError('Metriche non disponibili negli artefatti')
+                previous = self.read([job_id]).get(job_id)
+                metric_keys = ('sharpe', 'sortino', 'volatility_pct', 'average_trade_return_pct', 'volatility_positive_pct', 'volatility_negative_pct')
+                if previous and any(previous['performance'].get(key) is not None and performance.get(key) is None
+                                    for key in metric_keys):
+                    raise ValueError('Aggiornamento incompleto: conservate le metriche precedenti')
+                with self.repo.connect() as conn, conn.cursor() as cur:
+                    cur.execute('''INSERT INTO backtesting_metrics_cache (job_id, version, performance, computed_at)
+                        VALUES (%s, %s, %s::jsonb, NOW()) ON CONFLICT (job_id) DO UPDATE
+                        SET version=EXCLUDED.version, performance=EXCLUDED.performance, computed_at=NOW()''',
+                        (job_id, METRICS_CACHE_VERSION, json.dumps(performance)))
+                    conn.commit()
+            except Exception as exc:
+                with self.lock:
+                    self.errors[job_id] = str(exc)
+            finally:
+                with self.lock:
+                    self.pending.discard(job_id)
+                self.queue.task_done()
 
 REGISTRY_DIR = Path(os.environ.get('BT_SIMULATION_REGISTRY', Path(CONFIG_PATH) / 'backtesting'))
 ARTIFACTS = {'stats.html', 'results.json', 'returns.csv', 'trades.json', 'orders.json',
@@ -317,7 +401,7 @@ def enrich_performance(row):
     recovered = {}
     daily_metrics = dict(sharpe=None, sortino=None, volatility_pct=None, volatility_positive_pct=None, volatility_negative_pct=None)
     log_path = row.get('log_path')
-    if log_path:
+    if log_path and performance.get('average_trade_return_pct') is None:
         path = Path(log_path)
         try:
             stat = path.stat()
@@ -372,6 +456,35 @@ def enrich_performance(row):
 class SimulationService:
     def __init__(self, calculations, scheduler, repo):
         self.calculations, self.scheduler, self.repo = calculations, scheduler, repo
+        self.metrics_cache = MetricsCache(repo)
+
+    def _cached_receipt(self, row, cache):
+        receipt = dict(row.get('result') or {})
+        if row.get('kind') != 'simulation' or not row.get('done'):
+            return receipt
+        job_id = str(row['id'])
+        cached = cache.get(job_id)
+        if not cached or cached['version'] != METRICS_CACHE_VERSION:
+            if receipt.get('strategy') and receipt.get('run_id'):
+                self.metrics_cache.schedule(row)
+        performance = dict(receipt.get('performance') or {})
+        # Never show legacy Sharpe under the daily metric while awaiting cache.
+        performance.update(dict(sharpe=None, sortino=None, volatility_pct=None))
+        if cached:
+            performance.update(cached['performance'])
+        receipt['performance'] = performance
+        if isinstance(receipt.get('results'), dict):
+            sharpe = performance.get('sharpe')
+            receipt['results'] = dict(receipt['results'], Sharpe=round(sharpe, 3) if sharpe is not None else None)
+        return receipt
+
+    def refresh_metrics(self, job_id):
+        row = self.repo.get_calculation_job(job_id)
+        if not row or row.get('kind') != 'simulation' or not row.get('done'):
+            raise LookupError('Run completato non trovato')
+        self.metrics_cache.schedule(row, force=True)
+        cached = self.metrics_cache.read([job_id]).get(str(job_id))
+        return self.metrics_cache.status(str(job_id), cached)
 
     def submit(self, payload, *, schedule_id=None):
         config = studio.configuration(payload)
@@ -407,12 +520,14 @@ class SimulationService:
         # Polling lists carry small summaries. Full engine receipts, defaults
         # and coverage are fetched only when the operator opens a specific run.
         result = []
+        cache = self.metrics_cache.read([r['id'] for r in rows if r.get('kind') == 'simulation' and r.get('done')])
         for row in rows:
             if saved.get(row['id'], {}).get('deleted_at'):
                 continue
             snapshot = row.get('request_snapshot') or {}
-            receipt = enrich_performance(row)
+            receipt = self._cached_receipt(row, cache)
             result.append(dict(row, archive=saved.get(row['id'], {}),
+                metrics_cache=self.metrics_cache.status(str(row['id']), cache.get(str(row['id']))),
                 request_snapshot={k:v for k,v in snapshot.items() if k != 'data_coverage'},
                 result={k:v for k,v in receipt.items() if k in ('run_id','strategy','performance','artifacts','benchmark','benchmark_definition')}))
         return result
@@ -423,7 +538,10 @@ class SimulationService:
             raise LookupError('Simulazione cancellata')
         if not row or row['kind'] not in ('simulation', 'market_data_refresh'):
             raise LookupError('Simulazione non trovata')
-        return dict(row, result=enrich_performance(row), archive=metadata().get('runs', {}).get(job_id, {}))
+        cache = self.metrics_cache.read([job_id]) if row.get('kind') == 'simulation' and row.get('done') else {}
+        receipt = self._cached_receipt(row, cache)
+        return dict(row, result=receipt, metrics_cache=self.metrics_cache.status(str(job_id), cache.get(str(job_id))),
+                    archive=metadata().get('runs', {}).get(job_id, {}))
 
     def artifact(self, job_id, filename):
         if filename not in ARTIFACTS:

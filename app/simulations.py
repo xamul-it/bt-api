@@ -135,6 +135,11 @@ def job(job_id):
     return jsonify(service.job(job_id))
 
 
+@sim_bp.post('/jobs/<job_id>/refresh-metrics')
+def refresh_metrics(job_id):
+    return jsonify(service.refresh_metrics(job_id)), 202
+
+
 @sim_bp.patch('/jobs/<job_id>')
 def archive(job_id):
     return jsonify(service.archive_run(job_id, request.get_json() or {}))
