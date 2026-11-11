@@ -110,3 +110,15 @@ def test_production_dashboard_origin_and_referer(client, monkeypatch):
         assert client.get('/al/contexts', headers=headers).status_code == 200
     assert client.get('/al/contexts', headers={'Origin': 'https://bt-dash.ilz.it.evil.test'}).status_code == 403
     assert client.get('/al/contexts', headers={'Origin': 'http://bt-dash.ilz.it'}).status_code == 403
+
+
+def test_nontrade_activities_use_broker_date(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(live, 'ALPACA_CACHE_DIR', tmp_path)
+    monkeypatch.setattr(live, '_resolve_portfolio_credentials', lambda key: ('key', 'secret', True, key, 'Account'))
+    monkeypatch.setattr(live, '_alpaca_get', lambda *a, **k: ([{
+        'id': 'deposit', 'activity_type': 'CSD', 'date': '2026-10-21', 'net_amount': '1000'
+    }], None))
+    response = client.get('/al/activities?portfolio_key_id=p&activity_types=CSD')
+    assert response.status_code == 200
+    assert response.json['activities'][0]['timestamp'].startswith('2026-10-21')
+    assert response.json['activities'][0]['notional'] == 1000

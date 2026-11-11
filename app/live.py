@@ -622,7 +622,8 @@ def get_activities():
             qty = activity.get('qty')
             price = activity.get('price')
             side = activity.get('side')
-            transaction_time = _iso_or_none(activity.get('transaction_time'))
+            activity_date = activity.get('date')
+            transaction_time = _iso_or_none(activity.get('transaction_time') or (activity_date + 'T00:00:00Z' if activity_date and len(activity_date) == 10 else activity_date))
 
             activities.append({
                 'id': activity.get('id'),
