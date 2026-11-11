@@ -14,6 +14,7 @@ from app.watchtower import obs_bp
 from app.simulations import sim_bp
 from app.auth import init_auth
 from app.quote_monitor import quote_monitor_bp
+from app.knowledge import knowledge_bp
 
 import os
 import sys
@@ -131,6 +132,7 @@ app.register_blueprint(sc_bp, url_prefix=f'{url_prefix}/sc')
 # Watchtower / watchdog
 app.register_blueprint(obs_bp, url_prefix=f'{url_prefix}/obs')
 app.register_blueprint(sim_bp, url_prefix=f'{url_prefix}/simulations')
+app.register_blueprint(knowledge_bp, url_prefix=f'{url_prefix}/knowledge')
 
 # Session auth: config + /auth/* blueprint + before_request guard.
 # Replaces the Apache Basic Auth that used to gate /api and /dash.

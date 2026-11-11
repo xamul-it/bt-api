@@ -24,6 +24,53 @@ def test_contexts_never_expose_credentials(client, monkeypatch):
     assert b'secret' not in response.data
 
 
+def test_archive_only_returns_cached_or_empty_without_broker(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(live, 'ALPACA_CACHE_DIR', tmp_path)
+    monkeypatch.setattr(live, '_resolve_portfolio_credentials', lambda key: ('key', 'secret', True, key, 'Account'))
+    monkeypatch.setattr(live, '_alpaca_get', lambda *a, **k: pytest.fail('Archive must not call Alpaca'))
+    url = '/al/portfolio-history?portfolio_key_id=p&timeframe=5Min&archive_only=true&start=2026-01-01T00:00:00Z&end=2026-02-01T00:00:00Z'
+    response = client.get(url)
+    assert response.status_code == 200 and response.json['points'] == []
+    path = live._portfolio_history_cache_path('p', '5Min', 'market_hours')
+    live._store_history(path, [{'timestamp': '2026-01-02T00:00:00Z', 'equity': 100}], '5Min', 'market_hours', 100)
+    response = client.get(url)
+    assert response.json['points'][0]['equity'] == 100
+    assert response.json['cache']['mode'] == 'local'
+
+
+def test_scheduled_archive_keeps_existing_history_and_all_sessions(monkeypatch, tmp_path):
+    monkeypatch.setattr(live, 'ALPACA_CACHE_DIR', tmp_path)
+    monkeypatch.setattr(live.repo, 'available', lambda: True)
+    monkeypatch.setattr(live.repo, 'list_alpaca_portfolios', lambda active_only: [{'portfolio_key_id': 'p'}])
+    calls = []
+    def fetch(path, params, portfolio_key_id):
+        calls.append(params['intraday_reporting'])
+        return {'timestamp': [1767225600], 'equity': [123], 'timeframe': '5Min'}, None
+    monkeypatch.setattr(live, '_alpaca_get', fetch)
+    cache = live._portfolio_history_cache_path('p', '5Min', 'market_hours')
+    live._store_history(cache, [{'timestamp': '2025-01-01T00:00:00Z', 'equity': 100}], '5Min', 'market_hours', 100)
+    live.archive_portfolio_history()
+    assert calls == ['market_hours', 'extended_hours', 'continuous']
+    assert len(live._load_json(cache, {})['points']) == 2
+
+
+def test_trading_calendar_uses_local_holidays_early_close_and_reports_missing(client, monkeypatch, tmp_path):
+    import json
+    monkeypatch.setattr(live, 'SHARED_CONFIG_PATH', tmp_path)
+    (tmp_path / 'cache').mkdir()
+    (tmp_path / 'cache' / 'alpaca_calendar_cache.json').write_text(json.dumps({'months': {
+        '2026-11': {'days': {'2026-11-27': {'open': '2026-11-27T09:30:00', 'close': '2026-11-27T13:00:00'}}}
+    }}))
+    response = client.get('/al/trading-calendar?start=2026-11-26&end=2026-12-01')
+    assert response.status_code == 200
+    assert response.json['covered_months'] == ['2026-11']
+    assert response.json['missing_months'] == ['2026-12']
+    assert '2026-11-26' not in response.json['days']
+    session = response.json['days']['2026-11-27']
+    assert session['ah'] == 1795802400  # 18:00 UTC, 13:00 New York
+    assert session['close'] - session['ah'] == 4 * 3600
+
+
 @pytest.mark.parametrize('available,exception,status', [(False, None, 503), (True, ValueError('unknown'), 404), (True, RuntimeError('offline'), 503)])
 def test_explicit_context_never_falls_back_to_environment(client, monkeypatch, available, exception, status):
     monkeypatch.setattr(live.repo, 'available', lambda: available)

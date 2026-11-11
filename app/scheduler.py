@@ -225,6 +225,18 @@ def _base_job_id(job_id):
     return job_id[:-len(IMMEDIATE)] if job_id.endswith(IMMEDIATE) else job_id
 
 # Schedula il job di caricamento ticker
+def _archive_portfolio_history():
+    from app.live import archive_portfolio_history
+    archive_portfolio_history()
+
+
+_restore_job_state(scheduler.add_job(
+    _archive_portfolio_history,
+    _managed_trigger('Archivio equity Alpaca 5 minuti', CronTrigger(hour=5, minute=15, timezone='America/New_York')),
+    id='Archivio equity Alpaca 5 minuti', replace_existing=True, max_instances=1,
+    coalesce=True, misfire_grace_time=86400,
+))
+
 #scheduler.add_job(tk_srv.init_tickers(), 'interval', hours=24, start_date=datetime.now() + timedelta(seconds=10), 
 #                  id='Tickers list')
 

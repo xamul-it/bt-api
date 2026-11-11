@@ -1,10 +1,11 @@
 # Crea un Blueprint per il controller dello scheduler
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone, timedelta
 from flask import Blueprint, jsonify, request, abort
 #from alpaca_trade_api import REST
 from app.manager.cerebro_manager import CerebroManager
-from app.paths import CONFIG_PATH
+from app.paths import CONFIG_PATH, SHARED_CONFIG_PATH
+from strategies.market_sessions import NEW_YORK, calendar_row_utc
 
 from alpaca.trading.client import TradingClient
 from alpaca.data.historical import StockHistoricalDataClient
@@ -14,6 +15,7 @@ from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
 import os
 import requests
 import json
+import fcntl
 from pathlib import Path
 from urllib.parse import urlsplit
 from app.service.main_service import repo
@@ -199,6 +201,56 @@ def _merge_history_points(cache_payload, points, timeframe, intraday_reporting, 
     }
 
 
+def _store_history(cache_path, points, timeframe, reporting, base_value):
+    # Readers and scheduled/manual refreshes can run in separate API workers.
+    with open(str(cache_path) + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _load_json(cache_path, {'points': []})
+        merged = _merge_history_points(current, points, timeframe, reporting, base_value)
+        _save_json(cache_path, merged)
+        return merged
+
+
+def archive_portfolio_history():
+    """Refresh 5-minute history for active accounts even with the dashboard closed."""
+    if not repo.available():
+        raise RuntimeError('Registro conti Alpaca non disponibile')
+    now = datetime.now(timezone.utc)
+    failures = []
+    for account in repo.list_alpaca_portfolios(active_only=True):
+        key = account['portfolio_key_id']
+        for reporting in ('market_hours', 'extended_hours', 'continuous'):
+            params = {'start': (now - timedelta(days=29)).isoformat(), 'end': now.isoformat(),
+                      'timeframe': '5Min', 'intraday_reporting': reporting, 'pnl_reset': 'no_reset'}
+            try:
+                payload, error = _alpaca_get('/v2/account/portfolio/history', params=params, portfolio_key_id=key)
+                if error:
+                    raise RuntimeError(error[0])
+                if payload.get('timeframe') and payload['timeframe'] != '5Min':
+                    raise RuntimeError('Alpaca ha restituito un timeframe diverso da 5Min')
+                points = _portfolio_history_points(payload)
+                _store_history(_portfolio_history_cache_path(key, '5Min', reporting), points,
+                               '5Min', reporting, payload.get('base_value'))
+            except Exception as exc:
+                logger.warning('Archiviazione equity %s / %s fallita: %s', key, reporting, exc)
+                failures.append(f'{key} / {reporting}: {exc}')
+    if failures:
+        raise RuntimeError('; '.join(failures))
+
+
+def _portfolio_history_points(payload):
+    timestamps = payload.get('timestamp', [])
+    equity = payload.get('equity', [])
+    profit_loss = payload.get('profit_loss', [])
+    profit_loss_pct = payload.get('profit_loss_pct', [])
+    return [{
+        'timestamp': datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace('+00:00', 'Z'),
+        'equity': equity[idx] if idx < len(equity) else None,
+        'profit_loss': profit_loss[idx] if idx < len(profit_loss) else None,
+        'profit_loss_pct': profit_loss_pct[idx] if idx < len(profit_loss_pct) else None,
+    } for idx, ts in enumerate(timestamps)]
+
+
 def _filter_history_points(points, start_iso=None, end_iso=None):
     filtered = []
     start_ts = datetime.fromisoformat(start_iso.replace('Z', '+00:00')) if start_iso else None
@@ -354,6 +406,49 @@ def get_portfolio_contexts():
     } for row in rows])
 
 
+@al_bp.route('/trading-calendar', methods=['GET'])
+def portfolio_trading_calendar():
+    try:
+        start = date.fromisoformat(request.args.get('start', ''))
+        end = date.fromisoformat(request.args.get('end', ''))
+        if end < start or (end - start).days > 3660:
+            raise ValueError('invalid range')
+    except ValueError:
+        return jsonify({'error': 'Intervallo calendario non valido'}), 400
+    cache = _load_json(Path(SHARED_CONFIG_PATH) / 'cache' / 'alpaca_calendar_cache.json', {})
+    months = cache.get('months', {}) if isinstance(cache, dict) else {}
+    if not isinstance(months, dict):
+        months = {}
+    covered, missing, days = [], [], {}
+    year, month = start.year, start.month
+    while (year, month) <= (end.year, end.month):
+        key = f'{year:04d}-{month:02d}'
+        entry = months.get(key)
+        if not isinstance(entry, dict) or not isinstance(entry.get('days'), dict):
+            missing.append(key)
+        else:
+            decoded = {}
+            try:
+                for day_text, row in entry['days'].items():
+                    day = date.fromisoformat(day_text)
+                    if day.strftime('%Y-%m') != key:
+                        raise ValueError('calendar day outside month')
+                    if start <= day <= end:
+                        session = calendar_row_utc(day, row)
+                        opened = session['open'].replace(tzinfo=timezone.utc)
+                        closed = session['close'].replace(tzinfo=timezone.utc)
+                        pm = datetime.combine(day, time(4), NEW_YORK)
+                        decoded[day_text] = {'pm': int(pm.timestamp()), 'rth': int(opened.timestamp()),
+                                             'ah': int(closed.timestamp()), 'close': int((closed + timedelta(hours=4)).timestamp())}
+            except (ValueError, TypeError, KeyError):
+                missing.append(key)
+            else:
+                covered.append(key)
+                days.update(decoded)
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return jsonify({'days': days, 'covered_months': covered, 'missing_months': missing})
+
+
 @al_bp.route('/orders', methods=['GET'])
 def get_portfolio_orders():
     portfolio_key_id = request.args.get('portfolio_key_id')
@@ -407,6 +502,7 @@ def get_portfolio_history():
         'extended_hours': request.args.get('extended_hours', 'false').lower(),
     }
     prefer_cache = _to_bool(request.args.get('prefer_cache'), default=False)
+    archive_only = _to_bool(request.args.get('archive_only'), default=False)
 
     start = request.args.get('start') or request.args.get('date_start')
     normalized_start = _iso_or_none(start)
@@ -434,13 +530,13 @@ def get_portfolio_history():
         'updated_at': None,
     })
 
-    if prefer_cache and cache_payload.get('points'):
+    if archive_only or (prefer_cache and cache_payload.get('points')):
         cached_points = _filter_history_points(
             cache_payload.get('points', []),
             start_iso=normalized_start,
             end_iso=normalized_end,
         )
-        if cached_points:
+        if cached_points or archive_only:
             return jsonify(_history_response(
                 cached_points,
                 cache_payload.get('timeframe'),
@@ -475,30 +571,11 @@ def get_portfolio_history():
             ))
         return jsonify({'error': error[0]}), error[1]
 
-    timestamps = payload.get('timestamp', [])
-    equity = payload.get('equity', [])
-    profit_loss = payload.get('profit_loss', [])
-    profit_loss_pct = payload.get('profit_loss_pct', [])
     base_value = payload.get('base_value')
-
-    points = []
-    for idx, ts in enumerate(timestamps):
-        iso_ts = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace('+00:00', 'Z')
-        points.append({
-            'timestamp': iso_ts,
-            'equity': equity[idx] if idx < len(equity) else None,
-            'profit_loss': profit_loss[idx] if idx < len(profit_loss) else None,
-            'profit_loss_pct': profit_loss_pct[idx] if idx < len(profit_loss_pct) else None,
-        })
-
-    merged_cache = _merge_history_points(
-        cache_payload,
-        points,
-        payload.get('timeframe') or params['timeframe'],
-        params['intraday_reporting'],
-        base_value,
-    )
-    _save_json(cache_path, merged_cache)
+    points = _portfolio_history_points(payload)
+    actual_timeframe = payload.get('timeframe') or params['timeframe']
+    actual_path = _portfolio_history_cache_path(resolved_portfolio_key_id, actual_timeframe, params['intraday_reporting'])
+    merged_cache = _store_history(actual_path, points, actual_timeframe, params['intraday_reporting'], base_value)
 
     return jsonify(_history_response(
         points,
