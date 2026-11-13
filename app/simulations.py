@@ -300,7 +300,7 @@ def benchmark_definition_refresh(identity):
 @sim_bp.get('/data/<symbol>/bars')
 def bars(symbol):
     return jsonify(studio.ticker_bars(symbol, request.args.get('provider','yahoo_adj'),
-                request.args.get('timeframe','daily'), request.args.get('feed','sip'), int(request.args.get('limit',200))))
+                request.args.get('timeframe','daily'), request.args.get('feed','sip'), int(request.args.get('limit',200)), request.args.get('before')))
 
 
 @sim_bp.post('/data/refresh')
