@@ -9,7 +9,8 @@ from strategies.market_sessions import NEW_YORK, calendar_row_utc
 
 from alpaca.trading.client import TradingClient
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockLatestQuoteRequest
+from alpaca.data.requests import StockLatestQuoteRequest, StockLatestTradeRequest
+from alpaca.data.enums import DataFeed
 from alpaca.trading.requests import MarketOrderRequest
 from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
 import os
@@ -475,16 +476,29 @@ def get_portfolio_orders():
 @al_bp.route('/portfolio', methods=['GET'])
 def get_portfolio():
     portfolio_key_id = request.args.get('portfolio_key_id')
-    trading_client, _historical_client, resolved_key = _trading_clients(portfolio_key_id)
+    trading_client, historical_client, resolved_key = _trading_clients(portfolio_key_id)
     if trading_client is None:
         return jsonify({'error': 'Alpaca credentials not configured'}), 503
     try:
         account = trading_client.get_account()
         positions = trading_client.get_all_positions()
+        rows = [position.dict() for position in positions]
+        marks = {}
+        if rows:
+            try:
+                marks = historical_client.get_stock_latest_trade(StockLatestTradeRequest(
+                    symbol_or_symbols=list({row['symbol'] for row in rows}), feed=DataFeed.SIP))
+            except Exception:
+                logger.exception('Unable to retrieve SIP trades for portfolio %s', resolved_key)
+        for row in rows:
+            trade = marks.get(row['symbol'])
+            row['market_trade_price'] = getattr(trade, 'price', None)
+            timestamp = getattr(trade, 'timestamp', None)
+            row['market_trade_at'] = timestamp.isoformat() if timestamp else None
         return jsonify({
             'portfolio_key_id': resolved_key,
             'account': account.dict(),
-            'positions': [position.dict() for position in positions]
+            'positions': rows
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
