@@ -1312,6 +1312,24 @@ def watchtower_cron_backtest_rebuild_preview(profile):
         return jsonify({"error": str(exc)}), 503
 
 
+@obs_bp.route('/watchtower/cron/<profile>/backtest-settlements/<int:settlement_id>/close', methods=['POST'])
+def watchtower_cron_close_backtest_settlement(profile, settlement_id):
+    missing = _require_repo()
+    if missing:
+        return missing
+    payload = request.get_json(silent=True) or {}
+    try:
+        exit_date = date.fromisoformat(str(payload.get('exit_date') or ''))
+        row = repo.close_manual_backtest_settlement(profile, settlement_id, exit_date, payload.get('exit_price'))
+    except (TypeError, ValueError) as exc:
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 503
+    if not row:
+        return jsonify({'error': 'Posizione non disponibile, già chiusa o dati di ingresso non validi'}), 409
+    return jsonify(row)
+
+
 @obs_bp.route("/watchtower/cron/<profile>/backtest-rebuild", methods=["POST"])
 def watchtower_cron_backtest_rebuild(profile):
     missing = _require_repo()
