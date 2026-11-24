@@ -169,3 +169,33 @@ def test_nontrade_activities_use_broker_date(client, monkeypatch, tmp_path):
     assert response.status_code == 200
     assert response.json['activities'][0]['timestamp'].startswith('2026-10-21')
     assert response.json['activities'][0]['notional'] == 1000
+
+
+def test_concurrent_activity_requests_preserve_both_cache_updates(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr(live, 'ALPACA_CACHE_DIR', tmp_path)
+    monkeypatch.setattr(live, 'ENABLE_ORIGIN_CHECK', False)
+    monkeypatch.setattr(live, '_resolve_portfolio_credentials', lambda key: ('key', 'secret', True, key, 'Account'))
+    barrier = Barrier(2)
+
+    def fetch(path, params, portfolio_key_id):
+        barrier.wait(timeout=5)
+        activity_type = params['activity_types']
+        return [{'id': activity_type, 'activity_type': activity_type, 'date': '2026-10-21'}], None
+
+    monkeypatch.setattr(live, '_alpaca_get', fetch)
+    app = Flask(__name__)
+    app.config['TESTING'] = True
+    app.register_blueprint(live.al_bp, url_prefix='/al')
+
+    def request_activity(activity_type):
+        with app.test_client() as client:
+            response = client.get(f'/al/activities?portfolio_key_id=p&activity_types={activity_type}')
+            return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(request_activity, ['FILL', 'CSD'])) == [200, 200]
+    cache = live._load_json(live._activities_cache_path('p'), {})
+    assert {item['id'] for item in cache['activities']} == {'FILL', 'CSD'}

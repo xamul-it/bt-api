@@ -301,24 +301,27 @@ def _history_response(points, timeframe, base_value, cache_metadata=None):
 
 def _upsert_activities_cache(activities, portfolio_key_id):
     cache_path = _activities_cache_path(portfolio_key_id)
-    cache_payload = _load_json(cache_path, {'activities': [], 'updated_at': None})
-    by_id = {
-        activity['id']: activity
-        for activity in cache_payload.get('activities', [])
-        if activity.get('id')
-    }
-    for activity in activities:
-        activity_id = activity.get('id')
-        if activity_id:
-            by_id[activity_id] = activity
+    # Fills and capital flows may be refreshed concurrently by different workers.
+    with open(str(cache_path) + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache_payload = _load_json(cache_path, {'activities': [], 'updated_at': None})
+        by_id = {
+            activity['id']: activity
+            for activity in cache_payload.get('activities', [])
+            if activity.get('id')
+        }
+        for activity in activities:
+            activity_id = activity.get('id')
+            if activity_id:
+                by_id[activity_id] = activity
 
-    merged = [by_id[key] for key in sorted(by_id.keys())]
-    payload = {
-        'activities': merged,
-        'updated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
-    }
-    _save_json(cache_path, payload)
-    return payload
+        merged = [by_id[key] for key in sorted(by_id.keys())]
+        payload = {
+            'activities': merged,
+            'updated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+        }
+        _save_json(cache_path, payload)
+        return payload
 
 
 def _filter_cached_activities(cached_activities, params, symbol_filter=None):
