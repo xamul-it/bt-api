@@ -45,13 +45,46 @@ def config_lock():
         yield
 
 
-def save_config(symbols, source=None):
+CHANNELS = ('MIN', 'QUOTE', 'TRADE')
+_asset_cache = {'at': 0, 'key': None, 'rows': []}
+
+
+@quote_monitor_bp.get('/assets')
+def assets():
+    from app.live import _trading_clients
+    key = request.args.get('portfolio_key_id')
+    client, _, resolved = _trading_clients(key)
+    if client is None:
+        return jsonify(error='Credenziali Alpaca non configurate'), 503
+    try:
+        if _asset_cache['key'] != resolved or time.time() - _asset_cache['at'] > 3600:
+            rows = []
+            for asset in client.get_all_assets():
+                symbol = getattr(asset, 'symbol', '')
+                asset_class = str(getattr(getattr(asset, 'asset_class', ''), 'value', getattr(asset, 'asset_class', '')))
+                if valid_symbol(symbol) and asset_class == 'us_equity':
+                    def value(name):
+                        item = getattr(asset, name, '')
+                        return str(getattr(item, 'value', item) or '')
+                    rows.append({'symbol': symbol, 'name': value('name'), 'exchange': value('exchange'),
+                                 'status': value('status'), 'tradable': bool(getattr(asset, 'tradable', False))})
+            _asset_cache.update(at=time.time(), key=resolved, rows=rows)
+        return jsonify(rows=_asset_cache['rows'], updated_at=_asset_cache['at'])
+    except Exception:
+        return jsonify(error='Impossibile caricare il catalogo Alpaca'), 503
+
+
+def save_config(symbols, source=None, channels=None):
     with config_lock():
         payload = read_json(CONFIG, {'symbols': []})
         if source:
             payload.setdefault('sources', {})[source] = list(dict.fromkeys(symbols))
         else:
             payload['symbols'] = list(dict.fromkeys(symbols))
+            if channels is not None:
+                payload['channels'] = {s: channels.get(s, list(CHANNELS)) for s in payload['symbols']}
+            elif 'channels' in payload:
+                payload['channels'] = {s: payload['channels'].get(s, list(CHANNELS)) for s in payload['symbols']}
         if len(effective_symbols(payload)) > 100:
             raise ValueError('Massimo 100 simboli complessivi tra tutte le applicazioni')
         payload['updated_at'] = time.time()
@@ -74,11 +107,43 @@ def config():
     if (not isinstance(symbols, list) or len(symbols) > 100
             or any(not valid_symbol(symbol) for symbol in symbols)):
         return jsonify(error="Inserisci al massimo 100 simboli azionari validi, in maiuscolo"), 400
+    channels = body.get('channels')
+    if channels is not None and (not isinstance(channels, dict) or set(channels) - set(symbols)
+            or any(not isinstance(v, list) or not v or any(not isinstance(c, str) or c not in CHANNELS for c in v)
+                   or len(v) != len(set(v)) for v in channels.values())):
+        return jsonify(error='Seleziona almeno un flusso valido per ogni titolo'), 400
     try:
-        payload = save_config(symbols)
+        payload = save_config(symbols, channels=channels)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(payload)
+
+
+@quote_monitor_bp.route('/live-selection/<session>', methods=['PUT', 'DELETE'])
+def live_selection(session):
+    if not re.fullmatch(r'[a-f0-9]{32}', session):
+        return jsonify(error='Sessione non valida'), 400
+    body = request.get_json(silent=True) or {}
+    symbol = body.get('symbol')
+    if request.method == 'PUT' and not valid_symbol(symbol):
+        return jsonify(error='Simbolo non valido'), 400
+    with config_lock():
+        payload = read_json(CONFIG, {'symbols': []})
+        now = time.time()
+        sessions = {k: v for k, v in payload.get('live_sessions', {}).items()
+                    if isinstance(v, dict) and v.get('expires', 0) > now}
+        if request.method == 'PUT':
+            if len(sessions) >= 100 and session not in sessions:
+                return jsonify(error='Troppe sessioni live'), 429
+            sessions[session] = {'symbol': symbol, 'expires': now + 20}
+        else:
+            sessions.pop(session, None)
+        payload['live_sessions'] = sessions
+        with tempfile.NamedTemporaryFile(mode='w', dir=CONFIG.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle)
+        temporary.replace(CONFIG)
+    return jsonify(ok=True)
 
 
 @quote_monitor_bp.get('/status')
@@ -92,6 +157,7 @@ def status():
     config = read_json(CONFIG, {"symbols": []})
     state['desired_symbols'] = effective_symbols(config)
     state['manual_symbols'] = config.get('symbols', [])
+    state['manual_channels'] = {s: config.get('channels', {}).get(s, list(CHANNELS)) for s in state['manual_symbols']}
     state['sources'] = config.get('sources', {})
     # Presence of a file proves recorded history, not an active subscription.
     state['recordings'] = [{"symbol": symbol, "bytes": path.stat().st_size,

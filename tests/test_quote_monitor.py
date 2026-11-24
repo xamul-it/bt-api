@@ -206,3 +206,30 @@ def test_archive_index_is_explicit_and_returns_analysis_progress(client, monkeyp
     assert client.post('/monitor/archives/AAPL/index', json={'refresh': True}).status_code == 202
     assert calls == [True]
     assert client.get('/monitor/archives/AAPL/index').json['progress'] == 0.5
+
+
+def test_channel_preferences_and_temporary_live_selection(client):
+    result = client.put('/monitor/config', json={'symbols': ['AAPL'], 'channels': {'AAPL': ['MIN']}})
+    assert result.status_code == 200
+    assert client.get('/monitor/status').json['manual_channels'] == {'AAPL': ['MIN']}
+    token = 'a' * 32
+    assert client.put('/monitor/live-selection/' + token, json={'symbol': 'MSFT'}).status_code == 200
+    assert client.get('/monitor/config').json['live_sessions'][token]['symbol'] == 'MSFT'
+    assert client.delete('/monitor/live-selection/' + token).status_code == 200
+    assert client.get('/monitor/config').json['live_sessions'] == {}
+    assert client.put('/monitor/config', json={'symbols': ['AAPL'], 'channels': {'AAPL': []}}).status_code == 400
+    assert client.put('/monitor/config', json={'symbols': ['AAPL'], 'channels': {'AAPL': [{}]}}).status_code == 400
+    assert client.get('/monitor/config').json['channels'] == {'AAPL': ['MIN']}
+
+
+def test_asset_catalog_returns_stock_metadata(client, monkeypatch):
+    from app import live
+    from types import SimpleNamespace
+    asset = SimpleNamespace(symbol='AAPL', name='Apple Inc.', asset_class='us_equity', exchange='NASDAQ', status='active', tradable=True)
+    crypto = SimpleNamespace(symbol='BTC/USD', asset_class='crypto')
+    trading = SimpleNamespace(get_all_assets=lambda: [asset, crypto])
+    monkeypatch.setattr(live, '_trading_clients', lambda key: (trading, None, 'test-catalog'))
+    module._asset_cache.update(at=0, key=None, rows=[])
+    result = client.get('/monitor/assets')
+    assert result.status_code == 200
+    assert result.json['rows'] == [{'symbol': 'AAPL', 'name': 'Apple Inc.', 'exchange': 'NASDAQ', 'status': 'active', 'tradable': True}]
