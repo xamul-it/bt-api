@@ -81,6 +81,16 @@ def ticker_lists_refresh():
     return jsonify(service.refresh_ticker_lists(ticker=(request.get_json() or {}).get('ticker'))), 202
 
 
+@sim_bp.get('/ticker-lists/<ticker>/members')
+def ticker_list_members(ticker):
+    return jsonify(service.ticker_list_members(ticker))
+
+
+@sim_bp.post('/ticker-lists/<ticker>/members')
+def ticker_list_member_change(ticker):
+    return jsonify(service.change_ticker_list_member(ticker, request.get_json() or {}))
+
+
 @sim_bp.post('/ticker-lists/<ticker>/archive')
 def ticker_list_archive(ticker):
     return jsonify(service.archive_ticker_list(ticker))

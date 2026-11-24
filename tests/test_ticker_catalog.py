@@ -180,3 +180,27 @@ def test_http_catalog_upload_and_invalid_path(catalog, monkeypatch):
     assert client.get('/dyn/simulations/ticker-lists?symbol=A').json[0]['ticker'] == 'test.json'
     assert client.post('/dyn/simulations/ticker-lists', json={
         'ticker': '../bad', 'label': 'Bad', 'providers': ['yahoo']}).status_code == 400
+
+
+def test_member_edit_is_reversible_and_excluded_from_consumers(catalog, monkeypatch):
+    from flask import Flask
+    from ticker_catalog import build_plan
+    import app.simulations as views
+    service, srv, studio = catalog
+    save(service, 'tech', ['AAPL', 'NVDA'])
+    monkeypatch.setattr(views, 'service', service)
+    app = Flask(__name__)
+    app.register_blueprint(views.sim_bp, url_prefix='/dyn/simulations')
+    client = app.test_client()
+    url = '/dyn/simulations/ticker-lists/tech.json/members'
+    assert client.post(url, json={'symbol': 'nvda', 'action': 'disable'}).json == {
+        'active': ['AAPL'], 'inactive': ['NVDA']}
+    assert studio.resolve_symbols('tech.json') == ['AAPL']
+    assert build_plan(srv.metadata(), hour=1, minute=15)['groups'][0]['symbols'] == ['AAPL']
+    assert client.post(url, json={'symbol': 'nvda', 'action': 'add'}).status_code == 400
+    assert client.post(url, json={'symbol': 'aapl', 'action': 'disable'}).status_code == 400
+    assert client.post(url, json={'symbol': 'brk.b', 'action': 'add'}).status_code == 200
+    assert client.get(url).json == {'active': ['AAPL', 'BRK.B'], 'inactive': ['NVDA']}
+    assert client.post(url, json={'symbol': 'NVDA', 'action': 'enable'}).json == {
+        'active': ['AAPL', 'BRK.B', 'NVDA'], 'inactive': []}
+    assert client.post(url, json={'symbol': '.NVDA', 'action': 'add'}).status_code == 400

@@ -822,6 +822,50 @@ class SimulationService:
                     row['job'] = {k:job.get(k) for k in ('id', 'status', 'phase', 'error', 'finished_at')}
         return rows
 
+    def ticker_list_members(self, ticker):
+        ticker = studio.name(ticker, suffix='.json')
+        active = studio.resolve_symbols(ticker)
+        inactive = metadata().get('ticker_lists', {}).get(ticker, {}).get('inactive_symbols', [])
+        return {'active': active, 'inactive': [s for s in inactive if s not in active]}
+
+    def change_ticker_list_member(self, ticker, payload):
+        ticker = studio.name(ticker, suffix='.json')
+        symbol = payload.get('symbol')
+        action = payload.get('action')
+        if not isinstance(symbol, str) or not re.fullmatch(r'[A-Za-z0-9^_=-][A-Za-z0-9^_.=\-]{0,34}', symbol.strip()):
+            raise ValueError('Simbolo ticker non valido')
+        symbol = symbol.strip().upper()
+        if action not in ('add', 'disable', 'enable'):
+            raise ValueError('Operazione non valida')
+        path = studio.SHARED / 'tickers' / ticker
+        with registry() as state:
+            active = studio.resolve_symbols(ticker)
+            settings = state.setdefault('ticker_lists', {}).setdefault(ticker, {})
+            inactive = [s for s in settings.get('inactive_symbols', []) if s not in active]
+            if action == 'add':
+                if symbol in active or symbol in inactive:
+                    raise ValueError('Simbolo già presente nella lista')
+                if len(active) + len(inactive) >= 1000:
+                    raise ValueError('Massimo 1000 simboli per lista')
+                active.append(symbol)
+            elif action == 'disable':
+                if symbol not in active:
+                    raise ValueError('Simbolo attivo non trovato')
+                if len(active) == 1:
+                    raise ValueError('La lista deve conservare almeno un simbolo attivo')
+                active.remove(symbol)
+                inactive.append(symbol)
+            else:
+                if symbol not in inactive:
+                    raise ValueError('Simbolo disabilitato non trovato')
+                inactive.remove(symbol)
+                active.append(symbol)
+            temp = path.with_suffix('.tmp')
+            temp.write_text(json.dumps(active, indent=2))
+            temp.replace(path)
+            settings['inactive_symbols'] = inactive
+        return {'active': active, 'inactive': inactive}
+
     def save_ticker_list(self, payload, content=None, filename=''):
         from ticker_catalog import parse_symbols, validate_settings
         ticker = studio.name(payload.get('ticker'), suffix='.json')
