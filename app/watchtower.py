@@ -1320,13 +1320,30 @@ def watchtower_cron_close_backtest_settlement(profile, settlement_id):
     payload = request.get_json(silent=True) or {}
     try:
         exit_date = date.fromisoformat(str(payload.get('exit_date') or ''))
-        row = repo.close_manual_backtest_settlement(profile, settlement_id, exit_date, payload.get('exit_price'))
+        row = repo.close_manual_backtest_settlement(profile, settlement_id, exit_date, payload.get('exit_price'), payload.get('comment'))
     except (TypeError, ValueError) as exc:
         return jsonify({'error': str(exc)}), 400
     except Exception as exc:
         return jsonify({'error': str(exc)}), 503
     if not row:
         return jsonify({'error': 'Posizione non disponibile, già chiusa o dati di ingresso non validi'}), 409
+    return jsonify(row)
+
+
+@obs_bp.route('/watchtower/cron/<profile>/backtest-settlements/<int:settlement_id>/cancel', methods=['POST'])
+def watchtower_cron_cancel_backtest_settlement(profile, settlement_id):
+    missing = _require_repo()
+    if missing:
+        return missing
+    payload = request.get_json(silent=True) or {}
+    try:
+        row = repo.cancel_manual_backtest_settlement(profile, settlement_id, payload.get('comment'))
+    except (TypeError, ValueError) as exc:
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 503
+    if not row:
+        return jsonify({'error': 'Posizione Backtest non disponibile o non più pending'}), 409
     return jsonify(row)
 
 
