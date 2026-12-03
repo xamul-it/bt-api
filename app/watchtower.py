@@ -1144,7 +1144,8 @@ def watchtower_cron_profiles():
     missing = _require_repo()
     if missing:
         return missing
-    profiles = repo.list_known_profiles()
+    configured = {path.stem for path in _pbl.SCHEDULED_DIR.glob('*.env')}
+    profiles = sorted(set(repo.list_known_profiles()) | configured)
     registry = {row["assigned_profile"]: row for row in repo.list_assigned_portfolios()}
     summary = []
     for profile in profiles:
@@ -1345,6 +1346,22 @@ def watchtower_cron_cancel_backtest_settlement(profile, settlement_id):
     if not row:
         return jsonify({'error': 'Posizione Backtest non disponibile o non più pending'}), 409
     return jsonify(row)
+
+
+@obs_bp.route('/watchtower/cron/<profile>/backtest-reruns', methods=['POST'])
+def watchtower_cron_recover_backtest(profile):
+    missing = _require_repo()
+    if missing:
+        return missing
+    try:
+        job = calculation_service.enqueue_backtest_recovery(profile, request.get_json(silent=True) or {})
+    except CalculationConflict as exc:
+        return jsonify({'error': str(exc)}), 409
+    except (TypeError, ValueError) as exc:
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 503
+    return jsonify(job), 202
 
 
 @obs_bp.route("/watchtower/cron/<profile>/backtest-rebuild", methods=["POST"])

@@ -22,7 +22,7 @@ from run_provenance import PROVENANCE_SCHEMA_VERSION, _artifact_manifest, git_pr
 
 
 CALCULATION_JOB_PREFIX = "calculation:"
-ALLOWED_KINDS = {"baseline_build", "backtest_rebuild", "simulation", "market_data_refresh"}
+ALLOWED_KINDS = {"baseline_build", "backtest_rebuild", "simulation", "market_data_refresh", "backtest_recovery"}
 ACTIVE_STATUSES = ("queued", "running")
 WORKSPACE_ROOT = Path(os.environ.get("BT_WORKSPACE_ROOT", Path(__file__).resolve().parents[3])).resolve()
 CORE_PYTHON = Path(os.environ.get("BT_CORE_PYTHON", WORKSPACE_ROOT / "bt-core" / ".venv" / "bin" / "python"))
@@ -223,6 +223,29 @@ class CalculationJobService:
             kind="baseline_build", profile=profile,
             snapshot=self.baseline_snapshot(profile, payload), progress_total=0,
         )
+
+    def enqueue_backtest_recovery(self, profile: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from scheduled_backtest_recovery import recovery_cash
+        comment = wr.WatchtowerRepository._manual_settlement_comment(payload.get('comment'))
+        if not profile or profile in ('.', '..') or '/' in profile or '\\' in profile:
+            raise ValueError('Profilo non valido')
+        trading_date = date.fromisoformat(str(payload.get('trading_date') or ''))
+        if trading_date > date.today():
+            raise ValueError('La giornata da recuperare è futura')
+        # Validate the configured profile, without requiring an original run.
+        pbl.load_profile_env(profile)
+        receipts = self.repo.list_scheduled_entry_decisions(profile, limit=2000)
+        previous = next((row for row in receipts if row['source'] == 'backtest'
+                         and str(row['trading_date'])[:10] == trading_date.isoformat()), None)
+        supplied = payload.get('cash')
+        previous_payload = (previous or {}).get('payload') or {}
+        recorded = (previous_payload.get('last_recovery') or {}).get('cash') or (previous_payload.get('entry') or {}).get('sizing_capital')
+        cash = recovery_cash(recorded if supplied in (None, '') else supplied)
+        return self.create_job(kind='backtest_recovery', profile=profile, progress_total=1,
+                               snapshot={'kind': 'backtest_recovery', 'profile': profile,
+                                         'trading_date': trading_date.isoformat(), 'cash': cash,
+                                         'comment': comment, 'previous_receipt': previous,
+                                         'requested_at': datetime.now(timezone.utc).isoformat()})
 
     def enqueue_rebuild(self, profile: str, payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get("replace_backtest") is not True:
