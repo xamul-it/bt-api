@@ -68,6 +68,24 @@ def test_short_history_missing_artifacts_and_intraday_compounding(artifacts):
     assert result['rows'][0]['holdings'] is None
 
 
+def test_decision_history_is_per_session_and_missing_is_not_inferred(artifacts):
+    write, resolve = artifacts
+    write('returns.csv', ',return\n2026-11-19,0\n2026-11-20,0\n2026-11-23,0\n')
+    write('trades.json', [])
+    write('decisions.json', {'schema_version': 1, 'decisions': [
+        {'trading_date': '2026-11-20', 'signal_date': '2026-11-19', 'category': 'entry',
+         'outcome': 'no_orders', 'reasons': [{'code': 'cooldown', 'detail': 'Cooldown attivo'}]},
+    ]})
+    rows = build_diagnostics(resolve)['rows']
+    assert rows[0]['decisions'] == []
+    assert rows[1]['decisions'][0]['reasons'][0]['code'] == 'cooldown'
+    assert rows[2]['decisions'] == []
+    write('decisions.json', {'schema_version': 99, 'decisions': []})
+    result = build_diagnostics(resolve)
+    assert result['rows'][1]['decisions'] == []
+    assert any('decisions.json' in warning for warning in result['warnings'])
+
+
 def test_strict_json_and_closed_trade_only_statistics(artifacts):
     write, resolve = artifacts
     write('trades.json', [

@@ -142,14 +142,30 @@ def build_diagnostics(artifact, *, history_days=25):
         # A short run must not masquerade as a complete N-session window.
         windows.append(dict(days=count, comparison=dict(recent=recent) if len(dates) == count else None))
 
-    all_days = sorted(set(sessions) | set(opened) | set(closed) | set(holdings), reverse=True)
+    decisions = defaultdict(list)
+    try:
+        snapshot = read_json(artifact('decisions.json'))
+        if not isinstance(snapshot, dict) or snapshot.get('schema_version') != 1 or not isinstance(snapshot.get('decisions'), list):
+            raise ValueError('formato non riconosciuto')
+        for item in snapshot['decisions']:
+            if not isinstance(item, dict) or not day(item.get('trading_date')) or not isinstance(item.get('reasons'), list):
+                raise ValueError('decisione non valida')
+            decisions[day(item['trading_date'])].append(item)
+    except FileNotFoundError:
+        pass  # Older runs did not record decision history.
+    except (ValueError, json.JSONDecodeError) as exc:
+        decisions.clear()
+        warnings.append(f'decisions.json non leggibile: {exc}. Motivazioni non disponibili.')
+
+    all_days = sorted(set(sessions) | set(opened) | set(closed) | set(holdings) | set(decisions), reverse=True)
     rows = []
     for session in all_days[:history_days]:
         entries, exits = opened[session], closed[session]
         rows.append(dict(key=session, trading_date=session, statusLabel='Backtest', badgeColor='primary',
                          day_return=daily_returns[session] * 100 if session in daily_returns else None,
                          detail=f'{len(entries)} aperture · {len(exits)} chiusure',
-                         opened=entries, closed=exits, holdings=holdings.get(session)))
+                         opened=entries, closed=exits, holdings=holdings.get(session),
+                         decisions=decisions.get(session, [])))
     positions = []
     try:
         snapshot = read_json(artifact('positions.json'))

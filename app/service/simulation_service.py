@@ -105,7 +105,7 @@ class MetricsCache:
 
 REGISTRY_DIR = Path(os.environ.get('BT_SIMULATION_REGISTRY', Path(CONFIG_PATH) / 'backtesting'))
 ARTIFACTS = {'stats.html', 'results.json', 'returns.csv', 'trades.json', 'orders.json',
-             'orderhistory.json', 'positions.json', 'positions.csv', 'today.json', 'benchmark.csv'}
+             'orderhistory.json', 'positions.json', 'positions.csv', 'today.json', 'decisions.json', 'benchmark.csv'}
 
 
 @contextmanager
