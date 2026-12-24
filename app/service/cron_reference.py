@@ -4,6 +4,7 @@ Only input preparation is cron-specific. All three statistical calculations and
 their presentation contract are shared with simulation diagnostics.
 """
 import csv
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +13,40 @@ import profile_baseline as pbl
 from historical_coherence import BALANCE_METHOD, compare_reference_windows, unavailable
 from watchtower_runtime import baseline_metrics_from_trades, _trade_close_dt
 from app.service.simulation_diagnostics import day, read_json
+
+
+def empirical_cumulative(reference, sample, n):
+    """Historical two-sided rank of the arithmetic sum on N valid days."""
+    method = 'empirical_cumulative_v1'
+    def missing(reason):
+        return dict(status='unavailable', reason=reason, method=method)
+    if len(sample) != n:
+        return missing(f'Servono {n} giornate valide; disponibili {len(sample)}.')
+    try:
+        dates = [d for d, _ in sample]
+        if dates != sorted(set(dates)):
+            return missing('Date recenti non univoche o non ordinate.')
+        ref = [(d, float(v)) for d, v in reference if d < dates[0]]
+        values = [float(v) for _, v in sample]
+        if not all(math.isfinite(v) for _, v in ref) or not all(math.isfinite(v) for v in values):
+            return missing('Rendimenti giornalieri non validi.')
+        if [d for d, _ in ref] != sorted({d for d, _ in ref}):
+            return missing('Date storiche non univoche o non ordinate.')
+    except (TypeError, ValueError, OverflowError):
+        return missing('Rendimenti giornalieri non validi.')
+    count = len(ref) - n + 1
+    if count < 20:
+        return missing(f'Servono almeno 20 finestre storiche; disponibili {max(count, 0)}.')
+    historical = [math.fsum(v for _, v in ref[i:i+n]) for i in range(count)]
+    observed = math.fsum(values)
+    lower = sum(v <= observed for v in historical)
+    upper = sum(v >= observed for v in historical)
+    return dict(status='available', method=method, window_days=n,
+                historical_windows=count, lower_count=lower, upper_count=upper,
+                percentile=lower / count, fraction=min(1., 2 * min(lower, upper) / count),
+                cumulative=observed, historical_mean=math.fsum(historical) / count,
+                historical_start=ref[0][0], historical_end=ref[-1][0],
+                recent_start=dates[0], recent_end=dates[-1])
 
 
 def baseline_run_directory(profile, baseline, *, required_artifacts=('trades.json', 'returns.csv')):
@@ -105,6 +140,9 @@ def attach_cron_reference(overview, baseline):
             indicators = (dict(historical_coherence=unavailable(sample_reason),
                                balance_persistence=unavailable(sample_reason, method=BALANCE_METHOD))
                           if sample_reason else compare_reference_windows(reference, {n: valid})[n])
+            indicators['empirical_cumulative'] = (
+                dict(status='unavailable', reason=sample_reason, method='empirical_cumulative_v1')
+                if sample_reason else empirical_cumulative(reference, valid, n))
             for indicator in indicators.values():
                 indicator.update(unit='daily_entry_return', reference_source='profile_baseline',
                                  baseline_id=statistics['baseline_id'])

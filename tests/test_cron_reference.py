@@ -63,11 +63,29 @@ def test_incomplete_sample_never_changes_reference_window_length(baseline):
     data['reconciliation_statistics']['alpaca']['25']['recent']['daily_series'][0] = ('2026-10-01', None)
     cr.attach_cron_reference(data, selected)
     assert data['reconciliation_statistics']['alpaca']['25']['recent']['historical_coherence']['status'] == 'unavailable'
+    assert data['reconciliation_statistics']['alpaca']['25']['recent']['empirical_cumulative']['status'] == 'unavailable'
     assert data['reconciliation_statistics']['alpaca']['25']['recent']['effective_day_count'] == 24
     assert data['reconciliation_statistics']['alpaca']['3']['recent']['historical_coherence']['status'] != 'unavailable'
     assert data['reconciliation_statistics']['backtest']['25']['recent']['historical_coherence']['status'] != 'unavailable'
     cr.attach_cron_reference(data, None)
     assert 'baseline' in data['reconciliation_statistics']['backtest']['3']['recent']['historical_coherence']['reason']
+    assert 'baseline' in data['reconciliation_statistics']['backtest']['3']['recent']['empirical_cumulative']['reason']
+
+
+def test_empirical_cumulative_uses_equal_duration_prior_windows_and_inclusive_tails():
+    reference = [(f'2020-01-{i:02d}', float(i)) for i in range(1, 25)]
+    reference.append(('2026-01-02', 10000.0))
+    sample = [('2026-01-01', 10.0), ('2026-01-02', 10.0), ('2026-01-03', 10.0)]
+    result = cr.empirical_cumulative(reference, sample, 3)
+    assert result['status'] == 'available'
+    assert result['historical_windows'] == 22
+    assert result['historical_end'] == '2020-01-24'
+    assert result['lower_count'] == 9  # sums 6, 9, ..., 30
+    assert result['upper_count'] == 14  # the tie is included in both tails
+    assert result['percentile'] == pytest.approx(9 / 22)
+    assert result['fraction'] == pytest.approx(18 / 22)
+    assert cr.empirical_cumulative(reference, sample[:2], 3)['status'] == 'unavailable'
+    assert cr.empirical_cumulative(reference[:10], sample, 3)['status'] == 'unavailable'
 
 
 def test_original_metrics_contract_is_unchanged_by_optional_series(baseline):
