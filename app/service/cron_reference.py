@@ -4,6 +4,7 @@ Only input preparation is cron-specific. All three statistical calculations and
 their presentation contract are shared with simulation diagnostics.
 """
 import csv
+from collections import Counter, defaultdict
 import math
 import re
 from functools import lru_cache
@@ -45,6 +46,56 @@ def empirical_cumulative(reference, sample, n):
                 historical_windows=count, lower_count=lower, upper_count=upper,
                 percentile=lower / count, fraction=min(1., 2 * min(lower, upper) / count),
                 cumulative=observed, historical_mean=math.fsum(historical) / count,
+                historical_start=ref[0][0], historical_end=ref[-1][0],
+                recent_start=dates[0], recent_end=dates[-1])
+
+
+def empirical_matched_assets(reference, sample, asset_counts, n):
+    """Rank the observed sum against historical paths with matching daily breadth."""
+    method = 'empirical_cumulative_matched_assets_v1'
+    def missing(reason):
+        return dict(status='unavailable', reason=reason, method=method)
+    if len(sample) != n or len(asset_counts) != n:
+        return missing(f'Servono {n} giornate valide con numero di titoli noto.')
+    try:
+        dates = [d for d, _ in sample]
+        if dates != sorted(set(dates)) or [d for d, _ in asset_counts] != dates:
+            return missing('Date dei rendimenti e dei titoli non allineate.')
+        counts = [c for _, c in asset_counts]
+        if any(not isinstance(c, int) or isinstance(c, bool) or c < 1 for c in counts):
+            return missing('Numero di titoli non disponibile per tutte le giornate recenti.')
+        observed_values = [float(v) for _, v in sample]
+        if not all(math.isfinite(v) for v in observed_values):
+            return missing('Rendimenti recenti non validi.')
+        ref = [(d, trades) for d, trades in reference if d < dates[0]]
+        if [d for d, _ in ref] != sorted({d for d, _ in ref}):
+            return missing('Date storiche non univoche o non ordinate.')
+    except (TypeError, ValueError, OverflowError):
+        return missing('Dati giornalieri non validi.')
+    historical = []
+    for start in range(len(ref) - n + 1):
+        pnls, notionals = [], []
+        for (_, trades), count in zip(ref[start:start+n], counts):
+            if trades is None or len(trades) < count:
+                break
+            pnl = math.fsum(t[0] for t in trades[:count])
+            notional = math.fsum(t[1] for t in trades[:count])
+            if notional <= 0 or not math.isfinite(pnl) or not math.isfinite(notional):
+                break
+            pnls.append(pnl / notional)
+        else:
+            historical.append(math.fsum(pnls))
+    count = len(historical)
+    if count < 20:
+        return missing(f'Servono almeno 20 finestre storiche comparabili; disponibili {count}.')
+    observed = math.fsum(observed_values)
+    lower = sum(v <= observed for v in historical)
+    upper = sum(v >= observed for v in historical)
+    return dict(status='available', method=method, window_days=n, asset_counts=counts,
+                historical_windows=count, historical_candidates=max(0, len(ref)-n+1),
+                lower_count=lower, upper_count=upper, percentile=lower/count,
+                fraction=min(1., 2*min(lower, upper)/count), cumulative=observed,
+                historical_mean=math.fsum(historical)/count,
                 historical_start=ref[0][0], historical_end=ref[-1][0],
                 recent_start=dates[0], recent_end=dates[-1])
 
@@ -102,6 +153,60 @@ def _reference(directory, start, end, artifact_versions):
     return ([(session, gains[session]) for session in sorted(sessions) if session in gains and session not in open_days], excluded)
 
 
+@lru_cache(maxsize=8)
+def _ranked_reference(directory, start, end, artifact_versions):
+    """Reconcile entry order in the run log to every closed trade in each day."""
+    directory = Path(directory)
+    log = directory / 'runtime.log'
+    if not log.resolve().is_relative_to(directory.resolve()) or not log.is_file():
+        raise ValueError('Ordine storico dei titoli non disponibile nel log della baseline.')
+    trades = read_json(directory / 'trades.json')
+    if not isinstance(trades, list):
+        raise ValueError('Trade della baseline non leggibili.')
+    with (directory / 'returns.csv').open(newline='', encoding='utf-8') as stream:
+        reader = csv.reader(stream)
+        next(reader, None)
+        sessions = [day(row[0]) for row in reader if row]
+    if not all(sessions) or sessions != sorted(set(sessions)):
+        raise ValueError('Calendario del run della baseline non valido.')
+    next_session = dict(zip(sessions, sessions[1:]))
+    signals = defaultdict(list)
+    pattern = re.compile(r'MOC submitted (\S+): size=(\d+) feed_date=(\d{4}-\d{2}-\d{2})')
+    with log.open(encoding='utf-8') as stream:
+        for line in stream:
+            match = pattern.search(line)
+            if match and match[3] in next_session:
+                session = next_session[match[3]]
+                if start <= session <= end:
+                    signals[session].append((match[1], int(match[2])))
+    grouped = defaultdict(list)
+    for trade in trades:
+        session = day(trade.get('entry_signal_dt') or trade.get('open_datetime') or trade.get('entry_datetime'))
+        if session and start <= session <= end:
+            grouped[session].append(trade)
+    reference, _ = _reference(directory.as_posix(), start, end, artifact_versions[:2])
+    ranked = []
+    for session, _ in reference:
+        orders, daily = signals[session], grouped[session]
+        try:
+            keys = [(str(t['asset']), int(abs(float(t['size'])))) for t in daily]
+            if (not orders or len(set(orders)) != len(orders) or Counter(orders) != Counter(keys)
+                    or any(_trade_close_dt(t) is None for t in daily)):
+                raise ValueError()
+            by_key = dict(zip(keys, daily))
+            entries = []
+            for key in orders:
+                t = by_key[key]
+                pnl, value = float(t['pnl']), float(t['value'])
+                if not math.isfinite(pnl) or not math.isfinite(value) or value <= 0:
+                    raise ValueError()
+                entries.append((pnl, value))
+            ranked.append((session, entries))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            ranked.append((session, None))
+    return ranked
+
+
 def attach_cron_reference(overview, baseline):
     statistics = overview.get('reconciliation_statistics') or {}
     if not statistics:
@@ -109,6 +214,8 @@ def attach_cron_reference(overview, baseline):
     reason = None
     reference = []
     reference_excluded = []
+    ranked = []
+    ranked_reason = None
     try:
         if not baseline:
             raise ValueError('Seleziona una baseline per il riferimento storico.')
@@ -122,6 +229,13 @@ def attach_cron_reference(overview, baseline):
             raise ValueError('Nessuna seduta disponibile nelle date della baseline.')
     except (OSError, ValueError) as exc:
         reason = str(exc)
+    if not reason:
+        try:
+            log_path = directory / 'runtime.log'
+            log_version = log_path.stat().st_mtime_ns
+            ranked = _ranked_reference(str(directory), start, end, versions + (log_version,))
+        except (OSError, ValueError) as exc:
+            ranked_reason = f'Ordine storico dei titoli non disponibile: {exc}'
     statistics['baseline_id'] = baseline.get('id') if baseline else None
     for source in ('backtest', 'alpaca'):
         windows = statistics.get(source) or {}
@@ -141,8 +255,9 @@ def attach_cron_reference(overview, baseline):
                                balance_persistence=unavailable(sample_reason, method=BALANCE_METHOD))
                           if sample_reason else compare_reference_windows(reference, {n: valid})[n])
             indicators['empirical_cumulative'] = (
-                dict(status='unavailable', reason=sample_reason, method='empirical_cumulative_v1')
-                if sample_reason else empirical_cumulative(reference, valid, n))
+                dict(status='unavailable', reason=sample_reason or ranked_reason, method='empirical_cumulative_matched_assets_v1')
+                if sample_reason or ranked_reason else empirical_matched_assets(
+                    ranked, valid, recent.get('daily_asset_counts', []), n))
             for indicator in indicators.values():
                 indicator.update(unit='daily_entry_return', reference_source='profile_baseline',
                                  baseline_id=statistics['baseline_id'])

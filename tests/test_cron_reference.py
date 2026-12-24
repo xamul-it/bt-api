@@ -88,6 +88,38 @@ def test_empirical_cumulative_uses_equal_duration_prior_windows_and_inclusive_ta
     assert cr.empirical_cumulative(reference[:10], sample, 3)['status'] == 'unavailable'
 
 
+def test_empirical_matching_uses_each_recent_day_asset_count_without_bridging_gaps():
+    reference = [(f'2020-01-{i:02d}', [(float(i), 100.), (100., 100.)]) for i in range(1, 25)]
+    sample = [('2026-01-01', .1), ('2026-01-02', .6), ('2026-01-03', .12)]
+    counts = [('2026-01-01', 1), ('2026-01-02', 2), ('2026-01-03', 1)]
+    result = cr.empirical_matched_assets(reference, sample, counts, 3)
+    assert result['status'] == 'available'
+    assert result['historical_windows'] == 22
+    assert result['asset_counts'] == [1, 2, 1]
+    sums = [i/100 + (i+1+100)/200 + (i+2)/100 for i in range(1, 23)]
+    obs = sum(v for _, v in sample)
+    assert result['lower_count'] == sum(v <= obs for v in sums)
+    assert result['upper_count'] == sum(v >= obs for v in sums)
+    reference[10] = (reference[10][0], None)
+    result = cr.empirical_matched_assets(reference, sample, counts, 3)
+    assert result['status'] == 'unavailable'  # 19 remain, and the gap is not skipped
+    assert '19' in result['reason']
+    assert cr.empirical_matched_assets(reference, sample, counts[:-1], 3)['status'] == 'unavailable'
+    assert cr.empirical_matched_assets(reference, sample, [(d, None) for d, _ in counts], 3)['status'] == 'unavailable'
+
+
+def test_reconciliation_counts_only_distinct_identified_closed_settlements(monkeypatch):
+    import watchtower_runtime as wr
+    monkeypatch.setattr(wr, '_load_cached_market_windows', lambda: [{'day':f'2026-10-0{i}'} for i in range(1,4)])
+    settlements = [dict(trading_date='2026-10-01', source='alpaca', status='closed', symbol=s,
+                        qty=2, entry_price=100, pnl=10, pnl_pct=5) for s in ('AAPL','MSFT')]
+    result = wr.WatchtowerRepository.reconciliation_statistics([], settlements=settlements, as_of=date(2026,10,3), windows=(1,))
+    assert result['alpaca']['1']['recent']['daily_asset_counts'] == [('2026-10-01',2)]
+    settlements[1]['symbol'] = 'AAPL'
+    result = wr.WatchtowerRepository.reconciliation_statistics([], settlements=settlements, as_of=date(2026,10,3), windows=(1,))
+    assert result['alpaca']['1']['recent']['daily_asset_counts'] == [('2026-10-01',None)]
+
+
 def test_original_metrics_contract_is_unchanged_by_optional_series(baseline):
     trades = baseline[-1]
     original = baseline_metrics_from_trades(trades)
